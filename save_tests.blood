@@ -1,0 +1,49 @@
+namespace fugue.save_tests
+
+fn sample() -> fugue.text.Text fails { fugue.OutOfRange, fugue.BadOp } {
+    let a = fugue.text.Text.new(7)
+    let b = fugue.text.Text.new(300)
+    let sent: Vec<fugue.Op<std.text.Char>> = []
+    for c in "héllo 🎼".chars() { sent.push(a.insert(a.len(), c)?) }
+    for op in sent { b.apply(op)? }
+    let more = [b.insert(2, std.text.Char('x'))?, b.insert(2, std.text.Char('y'))?, b.delete(0)?]
+    let _ = a.insert(2, std.text.Char('z'))?
+    for op in more { a.apply(op)? }
+    a
+}
+
+test "save and load keep a document with several writers, deletions and emoji" {
+    let t = sample()?
+    let back = fugue.text.Text.load(7, t.save())?
+    assert back.to_str() == t.to_str()
+    assert back.ids() == t.ids()
+    // Opened by someone new, it reads the same and can be edited.
+    let other = fugue.text.Text.load(8, t.save())?
+    assert other.ids() == t.ids()
+    let op = other.insert(0, std.text.Char('!'))?
+    back.apply(op)?
+    assert back.to_str() == other.to_str()
+}
+
+test "an empty document saves and loads" {
+    let back = fugue.text.Text.load(1, fugue.text.Text.new(1).save())?
+    assert back.len() == 0 && back.to_str() == ""
+}
+
+test "damaged files are refused or read, never a crash" {
+    let data = sample()?.save()
+    for end in 0..data.len() {
+        let cut = try fugue.text.Text.load(7, data[0..end])
+        assert cut.is_err()
+    }
+    let refused: u64 = 0
+    for i in 0..data.len() {
+        for change in [1u8, 2u8, 3u8, 64u8, 127u8, 128u8, 255u8] {
+            let bad = data.clone()
+            bad[i] = bad[i] ^ change
+            let got = try fugue.text.Text.load(7, bad)
+            if got.is_err() { refused += 1 }
+        }
+    }
+    assert refused > data.len()
+}

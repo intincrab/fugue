@@ -1,0 +1,354 @@
+namespace fugue.text
+
+// Saved documents: the waypoints, which characters are deleted, and the text that is left. The
+// list order is not stored, because the tree already decides it. All numbers are LEB128.
+//
+//   "FUGUE1"  replica count
+//   per replica:  ID, character count, waypoint count
+//     per waypoint:  length, parent, side      the parent is 0 for the root, else
+//                                              1 + 2 * replica + side, then its counter
+//     run count, run lengths                   visible and deleted in turn, visible first
+//   byte length and UTF-8 of the visible characters, by replica and counter
+
+const MAGIC: str = "FUGUE1"
+
+/// The bytes are not a document saved by `Text.save`.
+@derive(Copy, Eq, Show)
+pub struct Corrupt { pub at: u64 }
+
+pub fn Text.save(t: Text) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(MAGIC)
+    put(mut out, t.peers.len())
+    let text = ""
+    for p in 0..t.peers.len() {
+        let peer = t.peers[p]
+        put(mut out, peer.replica)
+        put(mut out, peer.chars.len())
+        put(mut out, peer.waypoints.len())
+        for i in 0..peer.waypoints.len() {
+            let w = t.waypoints[peer.waypoints[i].to_u64()]
+            let end = last_of(t, peer.waypoints[i]).n + 1
+            put(mut out, (end - w.start).to_u64())
+            if w.parent == ROOT {
+                put(mut out, 0)
+            } else {
+                let side: u64 = if w.side == .Left { 0 } else { 1 }
+                put(mut out, 1 + 2 * w.parent.peer.to_u64() + side)
+                put(mut out, w.parent.n.to_u64())
+            }
+        }
+        let runs: Vec<u64> = [0]
+        let deleted = false
+        for s in peer.spans {
+            let span = t.spans[s.to_u64()]
+            if span.deleted != deleted {
+                deleted = span.deleted
+                runs.push(0)
+            }
+            runs[runs.len() - 1] += span.len.to_u64()
+            if !span.deleted {
+                for n in span.start..span.start + span.len {
+                    std.text.push_char(mut text, peer.chars[n.to_u64()])
+                }
+            }
+        }
+        put(mut out, runs.len())
+        for r in runs { put(mut out, r) }
+    }
+    put(mut out, text.len())
+    out.push_str(text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Opens a saved document as `replica`, which must be an ID that has never been used before, or
+/// the one that saved it if that copy is gone.
+pub fn Text.load(replica: u64, data: [u8]) -> Text fails { Corrupt } {
+    let r = Reader { at: 0 }
+    for i in 0..MAGIC.len() { if r.byte(data)? != MAGIC.byte(i) { fail Corrupt { at: i } } }
+    let t = Text.new(replica)
+    let count = r.num(data)?
+    let order: Vec<u32> = [] // saved replica number -> position in `peers`
+    let parents: Vec<Saved> = []
+    let hidden: Vec<Vec<u32>> = [] // by position in `peers`: where visibility flips
+    hidden.push([])
+    let sizes: Vec<u64> = []
+
+    for _ in 0..count {
+        let id = r.num(data)?
+        let peer = t.peer_at.lookup(id) ?? NONE
+        if peer == NONE { peer = add_peer(mut t, id); hidden.push([]) }
+        if order.contains(peer) { fail Corrupt { at: r.at } }
+        order.push(peer)
+        let size = r.num(data)?
+        if size >= NONE.to_u64() { fail Corrupt { at: r.at } }
+        sizes.push(size)
+
+        let start: u64 = 0
+        for _ in 0..r.num(data)? {
+            let len = r.num(data)?
+            if len == 0 || len > size - start { fail Corrupt { at: r.at } }
+            let code = r.num(data)?
+            let n = if code == 0 { 0u64 } else { r.num(data)? }
+            parents.push(Saved { e: Elem { peer, n: start.to_u32() }, code, n, at: r.at })
+            start += len
+        }
+        if start != size { fail Corrupt { at: r.at } }
+
+        let seen: u64 = 0
+        for i in 0..r.num(data)? {
+            let len = r.num(data)?
+            if len > size - seen || (len == 0 && i > 0) { fail Corrupt { at: r.at } }
+            seen += len
+            hidden[peer.to_u64()].push(seen.to_u32())
+        }
+        if seen != size { fail Corrupt { at: r.at } }
+    }
+
+    r.text(data, mut t, order, sizes, hidden)?
+    // Every waypoint must exist before any is linked: parents can come later in the file.
+    for s in parents {
+        let w = t.waypoints.len().to_u32()
+        t.waypoints.push(Waypoint {
+            peer: s.e.peer, start: s.e.n, parent: ROOT, side: .Right, next: NONE,
+        })
+        t.peers[s.e.peer.to_u64()].waypoints.push(w)
+    }
+    for i in 0..parents.len() {
+        let s = parents[i]
+        if s.code > 0 {
+            let from = (s.code - 1) / 2
+            if from >= count || s.n >= sizes[from] { fail Corrupt { at: s.at } }
+            let parent = Elem { peer: order[from], n: s.n.to_u32() }
+            let side: fugue.Side = if (s.code - 1) % 2 == 0 { .Left } else { .Right }
+            // A right child in the middle of a waypoint would have cut it in two.
+            if side == .Right && continues(t, parent) { fail Corrupt { at: s.at } }
+            t.waypoints[i].parent = parent
+            t.waypoints[i].side = side
+        }
+        let _ = link_sibling(mut t, i.to_u32())
+    }
+    let total: u64 = 0
+    for s in sizes { total += s }
+    // Waypoints that are each other's ancestors are never reached from the root.
+    if build_order(mut t, hidden) != total { fail Corrupt { at: data.len() } }
+    t
+}
+
+@derive(Copy)
+priv struct Saved { e: Elem, code: u64, n: u64, at: u64 }
+
+// Numbers
+
+priv fn put(mut out: std.bytes.Bytes, n: u64) {
+    let left = n
+    while left >= 128 {
+        out.push_byte((left % 128 + 128).to_u8())
+        left = left / 128
+    }
+    out.push_byte(left.to_u8())
+}
+
+priv struct Reader { at: u64 }
+
+priv fn Reader.byte(mut r: Reader, data: [u8]) -> u8 fails { Corrupt } {
+    if r.at >= data.len() { fail Corrupt { at: r.at } }
+    r.at += 1
+    data[r.at - 1]
+}
+
+priv fn Reader.num(mut r: Reader, data: [u8]) -> u64 fails { Corrupt } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = r.byte(data)?.to_u64()
+        if shift == 63 && b > 1 { fail Corrupt { at: r.at } }
+        n = n | ((b % 128) << shift)
+        if b < 128 { return n }
+        shift += 7
+    }
+    n
+}
+
+/// Reads the text and hands its characters to the visible elements; deleted ones get 0.
+priv fn Reader.text(
+    mut r: Reader, data: [u8], mut t: Text, order: [u32], sizes: [u64], hidden: [Vec<u32>],
+) fails { Corrupt } {
+    let len = r.num(data)?
+    if len != data.len() - r.at { fail Corrupt { at: r.at } }
+    let start = r.at
+    let text = std.text.from_utf8_slice(data[start..]) catch {
+        std.Malformed { at } => { fail Corrupt { at: start + at } }
+    }
+    let visible: u64 = 0
+    for p in order {
+        let from: u32 = 0
+        for i in 0..hidden[p.to_u64()].len() {
+            let to = hidden[p.to_u64()][i]
+            if i % 2 == 0 { visible += (to - from).to_u64() }
+            from = to
+        }
+    }
+    if std.text.char_count(text) != visible { fail Corrupt { at: start } }
+    // The counts are checked against the text, so deleted characters are all a file can inflate.
+    let chars: Vec<std.text.Char> = Vec.with_capacity<std.text.Char>(visible)
+    for c in text.chars() { chars.push(c) }
+    let next: u64 = 0
+    for k in 0..order.len() {
+        let p = order[k].to_u64()
+        t.peers[p].chars = Vec.with_capacity<std.text.Char>(sizes[k])
+        let from: u32 = 0
+        for i in 0..hidden[p].len() {
+            let to = hidden[p][i]
+            for _ in from..to {
+                if i % 2 == 0 {
+                    t.peers[p].chars.push(chars[next])
+                    next += 1
+                } else {
+                    t.peers[p].chars.push(std.text.Char(0))
+                }
+            }
+            from = to
+        }
+    }
+}
+
+// The list order, rebuilt by walking the tree
+
+/// Continue waypoint `w` from element `n`; `left_done` once `n`'s left children are visited.
+@derive(Copy)
+priv struct Visit { w: u32, n: u32, left_done: bool }
+
+/// Walks the tree as in Algorithm 1's `traverse` and makes the spans. Returns how many elements
+/// it reached.
+priv fn build_order(mut t: Text, hidden: [Vec<u32>]) -> u64 {
+    // Elements with left children, so the walk can jump between them.
+    let lefts: Vec<Vec<u32>> = []
+    for _ in t.peers { lefts.push([]) }
+    for e in t.first_left.keys_view() { lefts[e.peer.to_u64()].push(e.n) }
+    for p in 0..lefts.len() { lefts[p].sort() }
+
+    let reached: u64 = 0
+    let stack: Vec<Visit> = []
+    push_siblings(t, first_child(t, ROOT, .Right), mut stack)
+    while stack.len() > 0 {
+        let v = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let last = last_of(t, v.w)
+        let from = if v.left_done { v.n + 1 } else { v.n }
+        let stop = first_at_least(lefts[last.peer.to_u64()], from)
+        if stop <= last.n {
+            if stop > v.n { reached += add_run(mut t, hidden, last.peer, v.n, stop) }
+            stack.push(Visit { w: v.w, n: stop, left_done: true })
+            push_siblings(t, first_child(t, Elem { peer: last.peer, n: stop }, .Left), mut stack)
+        } else {
+            reached += add_run(mut t, hidden, last.peer, v.n, last.n + 1)
+            push_siblings(t, first_child(t, last, .Right), mut stack)
+        }
+    }
+    for p in 0..t.peers.len() {
+        let spans = std.mem.take(mut t.peers[p].spans)
+        spans.sort_by() { (a: u32, b: u32) -> Ordering =>
+            t.spans[a.to_u64()].start.cmp(t.spans[b.to_u64()].start)
+        }
+        t.peers[p].spans = move spans
+    }
+    build_treap(mut t)
+    reached
+}
+
+/// Pushes a sibling list so that its first waypoint is popped first.
+priv fn push_siblings(t: Text, first: u32, mut stack: Vec<Visit>) {
+    let base = stack.len()
+    let w = first
+    while w != NONE {
+        let way = t.waypoints[w.to_u64()]
+        stack.push(Visit { w, n: way.start, left_done: false })
+        w = way.next
+    }
+    let lo = base
+    let hi = stack.len()
+    while lo + 1 < hi {
+        hi -= 1
+        stack.swap(lo, hi)
+        lo += 1
+    }
+}
+
+/// The first value in sorted `xs` that is at least `n`, or `NONE`.
+priv fn first_at_least(xs: [u32], n: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if xs[mid] < n { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < xs.len() { xs[lo] } else { NONE }
+}
+
+/// Appends elements `from..to` of one replica to the list, one span per visible or deleted run.
+priv fn add_run(mut t: Text, hidden: [Vec<u32>], peer: u32, from: u32, to: u32) -> u64 {
+    let flips: [u32] = hidden[peer.to_u64()]
+    let run: u64 = 0
+    let hi = flips.len()
+    while run < hi {
+        let mid = run + (hi - run) / 2
+        if flips[mid] <= from { run = mid + 1 } else { hi = mid }
+    }
+    let n = from
+    while n < to {
+        let end = std.num.min(flips[run], to)
+        let deleted = run % 2 == 1
+        let last = t.spans.len()
+        let joins = false
+        if last > 0 {
+            let s = t.spans[last - 1]
+            joins = s.peer == peer && s.deleted == deleted && s.start + s.len == n
+        }
+        if joins {
+            t.spans[last - 1].len += end - n
+        } else {
+            t.spans.push(Span {
+                peer, start: n, len: end - n, deleted, up: NONE, left: NONE, right: NONE, visible: 0,
+            })
+            t.peers[peer.to_u64()].spans.push(last.to_u32())
+        }
+        n = end
+        run += 1
+    }
+    (to - from).to_u64()
+}
+
+/// Links `spans`, already in list order, into a treap in one pass along its right edge.
+priv fn build_treap(mut t: Text) {
+    let edge: Vec<u32> = []
+    for i in 0..t.spans.len() {
+        let s = i.to_u32()
+        let below = NONE
+        while edge.len() > 0 && priority(edge[edge.len() - 1]) < priority(s) {
+            below = edge[edge.len() - 1]
+            edge.truncate(edge.len() - 1)
+            count_visible(mut t, below)
+        }
+        t.spans[i].left = below
+        if below != NONE { t.spans[below.to_u64()].up = s }
+        if edge.len() > 0 {
+            let up = edge[edge.len() - 1]
+            t.spans[up.to_u64()].right = s
+            t.spans[i].up = up
+        } else {
+            t.top = s
+        }
+        edge.push(s)
+    }
+    while edge.len() > 0 {
+        count_visible(mut t, edge[edge.len() - 1])
+        edge.truncate(edge.len() - 1)
+    }
+}
+
+priv fn count_visible(mut t: Text, s: u32) {
+    let span = t.spans[s.to_u64()]
+    t.spans[s.to_u64()].visible =
+        own_visible(span) + visible_in(t, span.left) + visible_in(t, span.right)
+}
