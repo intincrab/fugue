@@ -1,0 +1,21 @@
+namespace fugue.bench_tests
+
+test "a recorded trace is read one character at a time" {
+    let recorded = fugue.bench.read_trace("""
+        {"startContent":"ab","endContent":"aXYc","txns":[
+        {"time":"","patches":[[1,1,"XY"]]},{"time":"","patches":[[3,0,"c"]]}]}
+        """)?
+    let trace = recorded.trace
+    assert trace.len() == 6 && recorded.end == "aXYc"
+    assert fugue.bench.plain_result(trace) == "aXYc"
+    assert fugue.bench.replay_text(trace, 1)?.to_str() == "aXYc"
+    assert fugue.bench.replay_text(trace, 3)?.to_str() == "aXYcaXYcaXYc"
+}
+
+test "JSON that is not a trace is refused" {
+    let refused = try { let _ = fugue.bench.read_trace("[]")?; false } catch {
+        fugue.bench.BadTrace {} => true
+        std.json.Bad { .. } => false
+    }
+    assert refused
+}

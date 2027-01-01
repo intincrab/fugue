@@ -1,0 +1,134 @@
+namespace fugue.bench
+
+// Section 6.1's benchmark: replay one long editing trace on a single replica, then save and load.
+
+@derive(Copy)
+pub struct Edit {
+    pub at: u64
+    /// `.None` deletes the character at `at`.
+    pub insert: Option<std.text.Char>
+}
+
+// The paper's trace: every keystroke of a LaTeX paper, ending at 104,852 characters.
+const INSERTS: u64 = 182315
+const DELETES: u64 = 77463
+
+/// A made-up trace with the same number of inserts and deletes as the paper's: bursts of typing
+/// and backspacing at a cursor that sometimes moves, mostly nearby.
+pub fn made_up_trace() -> Vec<Edit> {
+    let rng = std.rand.seeded(1)
+    let trace: Vec<Edit> = Vec.with_capacity<Edit>(INSERTS + DELETES)
+    let inserts = INSERTS
+    let deletes = DELETES
+    let len: u64 = 0
+    let cursor: u64 = 0
+    while inserts + deletes > 0 {
+        match rng.below(10) {
+            0 => cursor = rng.below(len + 1)
+            1 | 2 => {
+                let near = cursor + rng.below(400)
+                cursor = std.num.min(if near > 200 { near - 200 } else { 0 }, len)
+            }
+            _ => {}
+        }
+        let burst = 1 + rng.below(40)
+        if rng.below(inserts + deletes) < inserts {
+            for _ in 0..std.num.min(burst, inserts) {
+                let c = if rng.below(6) == 0 { 32u32 } else { (97 + rng.below(26)).to_u32() }
+                trace.push(Edit { at: cursor, insert: .Some(std.text.Char(c)) })
+                cursor += 1
+                len += 1
+                inserts -= 1
+            }
+        } else {
+            for _ in 0..std.num.min(std.num.min(burst, deletes), cursor) {
+                cursor -= 1
+                trace.push(Edit { at: cursor, insert: .None })
+                len -= 1
+                deletes -= 1
+            }
+        }
+    }
+    trace
+}
+
+/// What the trace should end as, worked out without any CRDT.
+pub fn plain_result(trace: [Edit]) -> str {
+    let chars: Vec<u32> = []
+    for e in trace {
+        if e.insert is .Some(c) {
+            let letter: u32 = c
+            chars.insert(e.at, letter) ?? ()
+        } else {
+            let _ = chars.remove(e.at) ?? 0
+        }
+    }
+    let out = ""
+    for c in chars { std.text.push_char(mut out, std.text.Char(c)) }
+    out
+}
+
+/// Replays the trace `times` times, each after the text left by the one before.
+pub fn replay_text(trace: [Edit], times: u64) -> fugue.text.Text fails { fugue.OutOfRange } {
+    let t = fugue.text.Text.new(1)
+    for _ in 0..times {
+        let base = t.len()
+        for e in trace {
+            let at = base + e.at
+            let _ = if e.insert is .Some(c) { t.insert(at, c)? } else { t.delete(at)? }
+        }
+    }
+    t
+}
+
+pub fn replay_simple(trace: [Edit], order: fugue.simple.Order)
+    -> fugue.simple.List<std.text.Char> fails { fugue.OutOfRange }
+{
+    let l = fugue.simple.List.new<std.text.Char>(1, order)
+    for e in trace {
+        let _ = if e.insert is .Some(c) { l.insert(e.at, c)? } else { l.delete(e.at)? }
+    }
+    l
+}
+
+/// Reads a recorded trace in the JSON format of github.com/josephg/editing-traces, one edit per
+/// character. The paper's trace is `automerge-paper.json` there.
+pub fn read_trace(text: str) -> Recorded fails { std.json.Bad, BadTrace } {
+    let root = std.json.Value.parse(text)?
+    let trace: Vec<Edit> = []
+    let .Some(start) = root.get_view("startContent") else { fail BadTrace {} }
+    add_patch(0, 0, start.as_str() ?? { fail BadTrace {} }, mut trace)
+    let .Some(end) = root.get_view("endContent") else { fail BadTrace {} }
+    let .Some(txns) = root.get_view("txns") else { fail BadTrace {} }
+    for i in 0..txns.len() {
+        let .Some(txn) = txns.at_view(i) else { fail BadTrace {} }
+        let .Some(patches) = txn.get_view("patches") else { fail BadTrace {} }
+        for j in 0..patches.len() {
+            let .Some(patch) = patches.at_view(j) else { fail BadTrace {} }
+            let .Some(at) = patch.at_view(0) else { fail BadTrace {} }
+            let .Some(gone) = patch.at_view(1) else { fail BadTrace {} }
+            let .Some(new) = patch.at_view(2) else { fail BadTrace {} }
+            add_patch(
+                at.as_u64() ?? { fail BadTrace {} }, gone.as_u64() ?? { fail BadTrace {} },
+                new.as_str() ?? { fail BadTrace {} }, mut trace,
+            )
+        }
+    }
+    Recorded { trace: move trace, end: end.as_str() ?? { fail BadTrace {} } }
+}
+
+/// A trace and the text its author ended up with.
+pub struct Recorded { pub trace: Vec<Edit>, pub end: str }
+
+/// The file is JSON, but not an editing trace.
+@derive(Copy, Eq, Show)
+pub struct BadTrace {}
+
+priv fn add_patch(at: u64, deleted: u64, text: str, mut trace: Vec<Edit>) {
+    for _ in 0..deleted { trace.push(Edit { at, insert: .None }) }
+    let i = at
+    for c in text.chars() {
+        trace.push(Edit { at: i, insert: .Some(c) })
+        i += 1
+    }
+}
