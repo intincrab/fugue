@@ -1,0 +1,202 @@
+namespace fugue
+
+const USAGE: str = """
+fugue demo                        the paper's examples, merged by Fugue and FugueMax
+fugue bench [TRACE.json [TIMES]]  replay a 260,000-edit trace, made up unless you name a
+                                  recorded one, TIMES times in a row
+"""
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let command = if args.len() > 0 { args[0].clone() } else { "demo" }
+    try {
+        match command {
+            "demo" => demo()?
+            "bench" => {
+                let times = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 1u64 }
+                if times == 0 { std.sys.Stdio.eprintln(USAGE); return 2 }
+                bench(if args.len() > 1 { .Some(args[1].clone()) } else { .None }, times)?
+            }
+            _ => { std.sys.Stdio.eprintln(USAGE); return 2 }
+        }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("fugue: can't read or write $path"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("fugue: the trace is not UTF-8"); 1 }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("fugue: the trace is not JSON"); 1 }
+        fugue.bench.BadTrace {} => { std.sys.Stdio.eprintln("fugue: not an editing trace"); 1 }
+        fugue.OutOfRange { index, len } => {
+            std.sys.Stdio.eprintln("fugue: an edit at $index is past the end, $len"); 1
+        }
+        fugue.BadOp.UnknownId { id } | fugue.BadOp.OutOfOrder { id } | fugue.BadOp.LeftOfRoot { id } => {
+            std.sys.Stdio.eprintln("fugue: bad operation $id"); 1
+        }
+        fugue.text.Corrupt { at } => { std.sys.Stdio.eprintln("fugue: bad saved document at $at"); 1 }
+    }
+}
+
+// Demo
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn demo() needs { std.sys.Stdio } fails { std.sys.IoError, OutOfRange, BadOp } {
+    say("Figure 1: two people add a line after \"milk\" while offline")?
+    let a = fugue.text.Text.new(1)
+    let b = fugue.text.Text.new(2)
+    exchange(type_in(mut a, 0, "milk\n")?, mut b)?
+    let eggs = type_in(mut a, 5, "eggs\n")?
+    let bread = type_in(mut b, 5, "bread\n")?
+    exchange(bread, mut a)?
+    exchange(eggs, mut b)?
+    say("  merged:  ${quoted(a.to_str())}")?
+    say("  same on both replicas: ${a.to_str() == b.to_str()}")?
+
+    say("\nFigure 2: each puts new items at the top, then a heading")?
+    a = fugue.text.Text.new(1)
+    b = fugue.text.Text.new(2)
+    exchange(type_in(mut a, 0, "Shopping\n")?, mut b)?
+    let fruit: Vec<Op<std.text.Char>> = []
+    for line in ["* bananas\n", "* apples\n", "Fruit:\n"] { fruit.append_move(move type_in(mut a, 9, line)?) }
+    let bakery: Vec<Op<std.text.Char>> = []
+    for line in ["* cake\n", "* bread\n", "Bakery:\n"] { bakery.append_move(move type_in(mut b, 9, line)?) }
+    exchange(bakery, mut a)?
+    exchange(fruit, mut b)?
+    say("  merged:  ${quoted(a.to_str())}")?
+    say("  same on both replicas: ${a.to_str() == b.to_str()}")?
+
+    say("\nFigure 7: some interleaving can't be avoided; FugueMax has the least")?
+    say("  Fugue:     ${figure_7(.Fugue)?}   (Y is cut off from B)")?
+    say("  FugueMax:  ${figure_7(.FugueMax)?}   (the order the paper proves is the only one)")?
+}
+
+priv fn type_in(mut t: fugue.text.Text, index: u64, text: str) -> Vec<Op<std.text.Char>>
+    fails { OutOfRange }
+{
+    let ops: Vec<Op<std.text.Char>> = []
+    for c in text.chars() { ops.push(t.insert(index + ops.len(), c)?) }
+    ops
+}
+
+priv fn exchange(ops: [Op<std.text.Char>], mut to: fugue.text.Text) fails { BadOp } {
+    for op in ops { to.apply(op)? }
+}
+
+priv fn quoted(s: str) -> str { s.replace("\n", "⏎ ") }
+
+/// A, B and C are inserted at once; then X between A and C, and Y between A and B, at once.
+priv fn figure_7(order: fugue.simple.Order) -> str fails { OutOfRange, BadOp } {
+    let first: Vec<Op<str>> = []
+    for (id, letter) in [(1u64, "A"), (2u64, "B"), (3u64, "C")] {
+        let l = fugue.simple.List.new<str>(id, order)
+        first.push(l.insert(0, letter.clone())?)
+    }
+    let one = fugue.simple.List.new<str>(5, order)
+    one.apply(first[0].clone())?
+    one.apply(first[2].clone())?
+    let x = one.insert(1, "X")?
+    let two = fugue.simple.List.new<str>(4, order)
+    two.apply(first[0].clone())?
+    two.apply(first[1].clone())?
+    let y = two.insert(1, "Y")?
+    one.apply(first[1].clone())?
+    one.apply(move y)?
+    two.apply(first[2].clone())?
+    two.apply(move x)?
+    let merged = std.text.join(one.values(), "")
+    assert std.text.join(two.values(), "") == merged
+    merged
+}
+
+// Benchmark
+
+priv fn bench(path: Option<str>, times: u64) needs { std.sys.Stdio, std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, fugue.bench.BadTrace, OutOfRange, fugue.text.Corrupt }
+{
+    let trace: Vec<fugue.bench.Edit> = []
+    let want = ""
+    if path is .Some(p) {
+        let fugue.bench.Recorded { trace: edits, end } = fugue.bench.read_trace(std.sys.Fs.read_text(p)?)?
+        trace = move edits
+        want = move end
+        check(fugue.bench.plain_result(trace) == want)
+    } else {
+        trace = fugue.bench.made_up_trace()
+        want = fugue.bench.plain_result(trace)
+    }
+    let inserts: u64 = 0
+    for e in trace { if e.insert is .Some(_) { inserts += 1 } }
+    say("trace: ${if path is .Some(p) { p.clone() } else { "made up" }}")?
+    want = std.text.join([want.clone() for _ in 0..times], "")
+    say("$inserts inserts, ${trace.len() - inserts} deletes, $times time(s)")?
+    say("${want.len()} bytes of text at the end\n")?
+
+    let t = fugue.bench.replay_text(trace, times)?
+    check(t.to_str() == want)
+    let data = t.save()
+    check(fugue.text.Text.load(1, data)?.to_str() == want)
+
+    let replay: Vec<u64> = []
+    let save: Vec<u64> = []
+    let load: Vec<u64> = []
+    // As in the paper, 5 warm-up rounds and then 10 that count; fewer for a repeated trace.
+    let warm_up = if times == 1 { 5u64 } else { 1u64 }
+    let rounds = if times == 1 { 10u64 } else { 5u64 }
+    for round in 0..warm_up + rounds {
+        let t0 = std.perf.now_ns()
+        let t = fugue.bench.replay_text(trace, times)?
+        let t1 = std.perf.now_ns()
+        let data = t.save()
+        let t2 = std.perf.now_ns()
+        let back = fugue.text.Text.load(1, data)?
+        let t3 = std.perf.now_ns()
+        check(back.len() == t.len())
+        if round >= warm_up { replay.push(t1 - t0); save.push(t2 - t1); load.push(t3 - t2) }
+    }
+    say("optimized Fugue (fugue.text), median of $rounds")?
+    say("  replay       ${per_second(trace.len() * times, median(replay))} edits/s")?
+    say("  save         ${millis(median(save))} ms, ${data.len()} bytes")?
+    say("  load         ${millis(median(load))} ms")?
+    say("  memory       ${memory_each(trace, times)? / 1024} KiB")?
+    say("  condensed    ${t.len_with_deleted()} characters in ${t.waypoint_count()} waypoints, ${t.span_count()} spans")?
+
+    // The direct versions would take too long, as in the paper's Table 4.
+    if times > 1 { return }
+    for order in [fugue.simple.Order.Fugue, fugue.simple.Order.FugueMax] {
+        let t0 = std.perf.now_ns()
+        let l = fugue.bench.replay_simple(trace, order)?
+        let took = std.perf.now_ns() - t0
+        let got = ""
+        for c in l.values() { std.text.push_char(mut got, c) }
+        check(got == want)
+        say("direct ${if order == .Fugue { "Fugue" } else { "FugueMax" }} (fugue.simple), one run")?
+        say("  replay       ${per_second(trace.len(), took)} edits/s")?
+    }
+}
+
+/// Bytes of memory one replayed document takes. The process's peak already includes reading the
+/// trace, so this opens some documents to get past that, then measures what as many more add.
+priv fn memory_each(trace: [fugue.bench.Edit], times: u64) -> u64 fails { OutOfRange } {
+    let open: Vec<fugue.text.Text> = []
+    let count = if times == 1 { 100u64 } else { 3u64 }
+    for _ in 0..count { open.push(fugue.bench.replay_text(trace, times)?) }
+    let before = std.perf.peak_rss_bytes() ?? 0
+    for _ in 0..count { open.push(fugue.bench.replay_text(trace, times)?) }
+    let after = std.perf.peak_rss_bytes() ?? 0
+    (after - before) / count
+}
+
+/// The benchmark is only worth reporting if every replay ends with the right text.
+priv fn check(ok: bool) { assert ok }
+
+priv fn median(xs: Vec<u64>) -> u64 {
+    let sorted = xs.clone()
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}
+
+priv fn per_second(edits: u64, ns: u64) -> u64 { edits * 1000000000 / ns }
+
+priv fn millis(ns: u64) -> str { std.text.fmt_f64_fixed(ns.to_f64() / 1000000.0, 2) }

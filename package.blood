@@ -1,4 +1,5 @@
 Package {
     name: "fugue"
     version: "0.1.0"
+    entry: "fugue.main"
 }
