@@ -184,3 +184,7 @@ blood test -k "random sessions" --seeds 0:500
 
 The algorithms, proofs and published measurements are the authors'. Their own implementation, in
 TypeScript, is at [mweidner037/fugue](https://github.com/mweidner037/fugue).
+
+## Licence
+
+[MIT](LICENSE)
