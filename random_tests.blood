@@ -1,0 +1,350 @@
+namespace fugue.random_tests
+
+// Random concurrent editing sessions, checked against the paper's definitions. The checks use
+// origins recorded here from the list order, never the tree inside the implementation.
+
+@derive(Copy)
+struct Origins { left: Option<fugue.Id>, right: Option<fugue.Id> }
+
+struct Site {
+    list: fugue.simple.List<std.text.Char>
+    text: fugue.text.Text
+    net: fugue.causal.Causal<fugue.Op<std.text.Char>>
+    /// Messages in `World.log` still on their way here.
+    inbox: Vec<u64>
+    deleted: Set<fugue.Id>
+    cursor: u64
+}
+
+struct World {
+    order: fugue.simple.Order
+    sites: Vec<Site>
+    log: Vec<fugue.causal.Message<fugue.Op<std.text.Char>>>
+    origins: Map<fugue.Id, Origins>
+}
+
+fn World.new(order: fugue.simple.Order, sites: u64) -> World {
+    // Not in order, so that ties don't always go to the first site.
+    let ids: [u64; 5] = [30, 10, 50, 20, 40]
+    let w = World { order, sites: [], log: [], origins: Map.new<fugue.Id, Origins>() }
+    for i in 0..sites {
+        w.sites.push(Site {
+            list: fugue.simple.List.new<std.text.Char>(ids[i], order),
+            text: fugue.text.Text.new(ids[i]),
+            net: fugue.causal.Causal.new<fugue.Op<std.text.Char>>(ids[i]),
+            inbox: [], deleted: Set.new<fugue.Id>(), cursor: 0,
+        })
+    }
+    w
+}
+
+fn Site.visible(s: Site) -> Vec<fugue.Id> {
+    [id for id in s.list.ids() if !s.deleted.contains(id)]
+}
+
+fn Site.letters(s: Site) -> str {
+    let out = ""
+    for c in s.list.values() { std.text.push_char(mut out, c) }
+    out
+}
+
+/// `std.text.Char` has no `==`, so operations are compared with plain numbers.
+fn plain(op: fugue.Op<std.text.Char>) -> fugue.Op<u32> {
+    match op {
+        .Delete { id } => .Delete { id }
+        .Insert { node } => {
+            let value: u32 = node.value
+            let fugue.Insert { id, parent, side, right_origin, .. } = node
+            .Insert { node: fugue.Insert<u32> { id, value, parent, side, right_origin } }
+        }
+    }
+}
+
+fn World.send(mut w: World, site: u64, move op: fugue.Op<std.text.Char>) {
+    let m = w.sites[site].net.send(move op)
+    for i in 0..w.sites.len() { if i != site { w.sites[i].inbox.push(w.log.len()) } }
+    w.log.push(move m)
+}
+
+fn World.insert(mut w: World, site: u64, index: u64, letter: u32) fails { fugue.OutOfRange } {
+    let value = std.text.Char(letter)
+    let visible = w.sites[site].visible()
+    let all = w.sites[site].list.ids()
+    let left: Option<fugue.Id> = if index == 0 { .None } else { .Some(visible[index - 1]) }
+    let next: u64 = 0
+    if left is .Some(l) { next = place(all, l) + 1 }
+    let right: Option<fugue.Id> = if next < all.len() { .Some(all[next]) } else { .None }
+
+    let op = w.sites[site].list.insert(index, value)?
+    if w.order == .Fugue {
+        let fast = w.sites[site].text.insert(index, value)?
+        assert plain(fast) == plain(op)
+    }
+    let .Insert { node } = op else { assert false; return }
+    w.origins.insert(node.id, Origins { left, right })
+
+    // Strong list specification (b): the new element sits at `index`, and nothing else moved.
+    let want = visible.clone()
+    want.insert(index, node.id) ?? ()
+    assert w.sites[site].visible() == want
+    w.sites[site].cursor = index + 1
+    w.send(site, move op)
+}
+
+fn World.delete(mut w: World, site: u64, index: u64) fails { fugue.OutOfRange } {
+    let op = w.sites[site].list.delete(index)?
+    if w.order == .Fugue {
+        let fast = w.sites[site].text.delete(index)?
+        assert plain(fast) == plain(op)
+    }
+    let .Delete { id } = op else { assert false; return }
+    let _ = w.sites[site].deleted.insert(id)
+    w.sites[site].cursor = index
+    w.send(site, move op)
+}
+
+fn World.deliver(mut w: World, site: u64, slot: u64) fails { fugue.BadOp } {
+    let m = w.sites[site].inbox[slot]
+    let _ = w.sites[site].inbox.swap_remove(slot) ?? 0
+    for op in w.sites[site].net.receive(w.log[m].clone()) {
+        if op is .Delete { id } { let _ = w.sites[site].deleted.insert(id) }
+        if w.order == .Fugue { w.sites[site].text.apply(op)? }
+        w.sites[site].list.apply(op.clone())?
+    }
+}
+
+/// Mostly typing at a cursor, as people do, with jumps, prepending and deletes mixed in.
+fn World.step(mut w: World, mut t: std.Tape) fails { fugue.OutOfRange, fugue.BadOp } {
+    let site = t.pick(w.sites.len())
+    let waiting = w.sites[site].inbox.len()
+    if waiting > 0 && t.pick(3) == 0 {
+        w.deliver(site, t.pick(waiting))?
+    } else {
+        let len = w.sites[site].list.len()
+        let at = std.num.min(w.sites[site].cursor, len)
+        let value = (97 + t.pick(26)).to_u32()
+        match t.pick(8) {
+            0 => w.insert(site, t.pick(len + 1), value)?
+            1 | 2 => { w.insert(site, at, value)?; w.sites[site].cursor = at }
+            3 => if len > 0 { w.delete(site, t.pick(len))? }
+            4 => if at > 0 { w.delete(site, at - 1)? }
+            _ => w.insert(site, at, value)?
+        }
+    }
+    w.check(site)
+}
+
+fn World.finish(mut w: World) fails { fugue.OutOfRange, fugue.BadOp } {
+    for site in 0..w.sites.len() {
+        while w.sites[site].inbox.len() > 0 { w.deliver(site, 0)? }
+        assert w.sites[site].net.waiting_count() == 0
+        w.check(site)
+        if w.order == .Fugue { check_saved(w.sites[site].text)? }
+    }
+}
+
+/// A saved document opens as the same document, and edits to it make the same operations.
+fn check_saved(t: fugue.text.Text) fails { fugue.OutOfRange, fugue.BadOp } {
+    let data = t.save()
+    let id = t.replica()
+    let a = fugue.text.Text.load(id, data) catch { fugue.text.Corrupt { .. } => { assert false; return } }
+    assert a.ids() == t.ids() && a.to_str() == t.to_str() && a.len() == t.len()
+    assert a.save() == data
+    let b = fugue.text.Text.load(id, data) catch { fugue.text.Corrupt { .. } => { assert false; return } }
+    for i in 0..12u64 {
+        let op = if i % 3 == 2 { a.delete(i * 7 % a.len())? }
+            else { a.insert(i * 5 % (a.len() + 1), std.text.Char(65))? }
+        b.apply(op)?
+        assert a.ids() == b.ids() && a.to_str() == b.to_str()
+    }
+}
+
+/// The checks that hold on every replica after every step.
+fn World.check(w: World, site: u64) {
+    let s = w.sites[site]
+    let ids = s.list.ids()
+    if w.order == .Fugue {
+        assert s.text.ids() == ids
+        assert s.text.len() == s.list.len()
+        assert s.text.to_str() == s.letters()
+    }
+    assert w.forward_ok(ids)
+    assert w.ties_ok(ids)
+    if w.order == .FugueMax { assert w.backward_ok(ids) }
+    assert w.recipe(ids) == ids
+}
+
+fn place(ids: [fugue.Id], id: fugue.Id) -> u64 {
+    for i in 0..ids.len() { if ids[i] == id { return i } }
+    std.u64.MAX
+}
+
+fn World.left(w: World, id: fugue.Id) -> Option<fugue.Id> {
+    let o = w.origins.lookup(id) ?? Origins { left: .None, right: .None }
+    o.left
+}
+
+fn World.right(w: World, id: fugue.Id) -> Option<fugue.Id> {
+    let o = w.origins.lookup(id) ?? Origins { left: .None, right: .None }
+    o.right
+}
+
+/// Definition 4 (1), forward non-interleaving: the first element with left origin A follows A.
+fn World.forward_ok(w: World, ids: [fugue.Id]) -> bool {
+    let met = Set.new<Option<fugue.Id>>()
+    for i in 0..ids.len() {
+        let left = w.left(ids[i])
+        if !met.insert(left) { continue }
+        let before: Option<fugue.Id> = if i == 0 { .None } else { .Some(ids[i - 1]) }
+        if before != left { return false }
+    }
+    true
+}
+
+/// Definition 4 (2), backward non-interleaving: the last element with right origin B comes right
+/// before B, unless Lemma 5 makes that impossible.
+fn World.backward_ok(w: World, ids: [fugue.Id]) -> bool {
+    for b in 0..ids.len() {
+        let last = std.u64.MAX
+        for a in 0..ids.len() { if w.right(ids[a]) == .Some(ids[b]) { last = a } }
+        if last == std.u64.MAX || last + 1 == b { continue }
+        if !w.excused(ids, last, b) { return false }
+    }
+    true
+}
+
+/// Lemma 5: A and B have different left origins, and some C between A.leftOrigin and B is not a
+/// descendant of A.leftOrigin in the left-origin tree.
+fn World.excused(w: World, ids: [fugue.Id], a: u64, b: u64) -> bool {
+    let left = w.left(ids[a])
+    if left == w.left(ids[b]) { return false }
+    let .Some(root) = left else { return false } // everything descends from the start
+    for c in place(ids, root) + 1..b {
+        let up = w.left(ids[c])
+        let found = false
+        while up is .Some(id) {
+            if id == root { found = true; break }
+            up = w.left(id)
+        }
+        if !found { return true }
+    }
+    false
+}
+
+/// Definition 4 (3): the same origins on both sides means ID order.
+fn World.ties_ok(w: World, ids: [fugue.Id]) -> bool {
+    for a in 0..ids.len() {
+        for b in a + 1..ids.len() {
+            let same = w.left(ids[a]) == w.left(ids[b]) && w.right(ids[a]) == w.right(ids[b])
+            if same && ids[b] < ids[a] { return false }
+        }
+    }
+    true
+}
+
+/// Section 5.5's recipe for the list order, built from the origins alone: a pre-order walk of the
+/// left-origin tree, its siblings in a post-order walk of their right-origin forest. For FugueMax
+/// the forest's roots go by right origin, last first, and `ids` says which origin is later.
+fn World.recipe(w: World, ids: [fugue.Id]) -> Vec<fugue.Id> {
+    let out: Vec<fugue.Id> = []
+    w.walk_left(ids, .None, mut out)
+    out
+}
+
+fn World.walk_left(w: World, ids: [fugue.Id], left: Option<fugue.Id>, mut out: Vec<fugue.Id>) {
+    let family = [id for id in ids if w.left(id) == left]
+    if family.len() == 0 { return }
+    let roots: Vec<fugue.Id> = []
+    for id in family {
+        let inside = false
+        if w.right(id) is .Some(r) { inside = family.contains(r) }
+        if !inside { roots.push(id) }
+    }
+    roots.sort()
+    if w.order == .FugueMax {
+        roots.sort_by() { (a: fugue.Id, b: fugue.Id) -> Ordering =>
+            let pa = w.right_place(ids, a)
+            let pb = w.right_place(ids, b)
+            if pa == pb { a.cmp(b) } else { pb.cmp(pa) }
+        }
+    }
+    let siblings: Vec<fugue.Id> = []
+    for r in roots { w.walk_right(family, r, mut siblings) }
+    for s in siblings {
+        out.push(s)
+        w.walk_left(ids, .Some(s), mut out)
+    }
+}
+
+fn World.walk_right(w: World, family: [fugue.Id], at: fugue.Id, mut out: Vec<fugue.Id>) {
+    let kids = [id for id in family if w.right(id) == .Some(at)]
+    kids.sort()
+    for k in kids { w.walk_right(family, k, mut out) }
+    out.push(at)
+}
+
+fn World.right_place(w: World, ids: [fugue.Id], id: fugue.Id) -> u64 {
+    let .Some(r) = w.right(id) else { return std.u64.MAX }
+    place(ids, r)
+}
+
+/// Runs one session and checks that every replica ends up the same, with the same order
+/// throughout: each list along the way must be a subsequence of the final one.
+fn session(order: fugue.simple.Order, sites: u64, steps: u64, mut t: std.Tape)
+    fails { fugue.OutOfRange, fugue.BadOp }
+{
+    let w = World.new(order, sites)
+    let along: Vec<Vec<fugue.Id>> = []
+    for _ in 0..steps {
+        w.step(mut t)?
+        along.push(w.sites[t.pick(sites)].list.ids())
+    }
+    w.finish()?
+    let all = w.sites[0].list.ids()
+    assert all.len() == w.origins.len()
+    for s in w.sites {
+        assert s.list.ids() == all
+        assert s.letters() == w.sites[0].letters()
+    }
+    for ids in along {
+        let i: u64 = 0
+        for id in all { if i < ids.len() && ids[i] == id { i += 1 } }
+        assert i == ids.len()
+    }
+}
+
+test "fugue: random sessions" (seed: u64, mut t: std.Tape) {
+    let sites = 2 + t.pick(4)
+    session(.Fugue, sites, 40, mut t)?
+}
+
+test "fuguemax: random sessions are maximally non-interleaving" (seed: u64, mut t: std.Tape) {
+    let sites = 2 + t.pick(4)
+    session(.FugueMax, sites, 40, mut t)?
+}
+
+test "the backward check can fail: fugue breaks it in figure 7" {
+    // IDs 30, 10, 50, 20, 40 for sites 0 to 4, so A, B, C are 10, 20, 30.
+    for order in [fugue.simple.Order.Fugue, fugue.simple.Order.FugueMax] {
+        let w = World.new(order, 5)
+        w.insert(1, 0, 'A')?
+        w.insert(3, 0, 'B')?
+        w.insert(0, 0, 'C')?
+        // X between A and C comes from site 2 (ID 50), Y between A and B from site 4 (ID 40).
+        w.deliver(2, place_of(w, 2, 0))?
+        w.deliver(2, place_of(w, 2, 2))?
+        w.insert(2, 1, 'X')?
+        w.deliver(4, place_of(w, 4, 0))?
+        w.deliver(4, place_of(w, 4, 1))?
+        w.insert(4, 1, 'Y')?
+        for s in 0..5u64 { while w.sites[s].inbox.len() > 0 { w.deliver(s, 0)? } }
+        let ids = w.sites[0].list.ids()
+        assert w.forward_ok(ids)
+        assert w.backward_ok(ids) == (order == .FugueMax)
+    }
+}
+
+fn place_of(w: World, site: u64, message: u64) -> u64 {
+    for i in 0..w.sites[site].inbox.len() { if w.sites[site].inbox[i] == message { return i } }
+    std.u64.MAX
+}
