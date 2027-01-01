@@ -1,0 +1,593 @@
+namespace fugue.text
+
+const NONE: u32 = std.u32.MAX
+
+/// An element, named by its replica's position in `Text.peers` and its counter.
+@derive(Copy, Eq, Hash)
+priv struct Elem { peer: u32, n: u32 }
+
+/// The tree root. It is never stored, only used as a parent.
+const ROOT: Elem = Elem { peer: std.u32.MAX, n: std.u32.MAX }
+
+/// Consecutive elements of one replica in which each element after the first is the only right
+/// child of the one before. Typing a sentence makes one waypoint, not one node per character.
+@derive(Copy)
+priv struct Waypoint {
+    peer: u32
+    start: u32
+    parent: Elem
+    side: fugue.Side
+    /// The next waypoint on the same side of the same parent, in ID order.
+    next: u32
+}
+
+/// Consecutive elements of one replica that are also neighbours in the list, all visible or all
+/// deleted. Spans are the nodes of a treap in list order, which finds an index in O(log spans).
+@derive(Copy)
+priv struct Span {
+    peer: u32
+    start: u32
+    len: u32
+    deleted: bool
+    up: u32
+    left: u32
+    right: u32
+    /// Visible elements in this treap subtree.
+    visible: u32
+}
+
+priv struct Peer {
+    replica: u64
+    /// One per element; deleted characters are zeroed.
+    chars: Vec<std.text.Char>
+    /// Indexes into `Text.waypoints` and `Text.spans`, by `start`.
+    waypoints: Vec<u32>
+    spans: Vec<u32>
+}
+
+/// A replica of a text document using Fugue, condensed as in Section 6 of the paper.
+///
+/// It sends, accepts and orders exactly what `fugue.simple.List` does with `Order.Fugue`. At most
+/// 2^32 - 1 characters per replica.
+pub struct Text {
+    priv peers: Vec<Peer>
+    priv peer_at: Map<u64, u32>
+    priv waypoints: Vec<Waypoint>
+    /// First child waypoint on each side. An element's next-in-waypoint child is not listed.
+    priv first_left: Map<Elem, u32>
+    priv first_right: Map<Elem, u32>
+    priv spans: Vec<Span>
+    priv top: u32
+}
+
+pub fn Text.new(replica: u64) -> Text {
+    let t = Text {
+        peers: [], peer_at: Map.new<u64, u32>(), waypoints: [],
+        first_left: Map.new<Elem, u32>(), first_right: Map.new<Elem, u32>(), spans: [], top: NONE,
+    }
+    let _ = add_peer(mut t, replica)
+    t
+}
+
+/// This replica's ID.
+pub fn Text.replica(t: Text) -> u64 { t.peers[0].replica }
+
+/// Number of characters, not counting deleted ones.
+pub fn Text.len(t: Text) -> u64 { visible_in(t, t.top).to_u64() }
+
+/// Every character the replica has seen, deleted ones included.
+pub fn Text.len_with_deleted(t: Text) -> u64 {
+    let n: u64 = 0
+    for p in t.peers { n += p.chars.len() }
+    n
+}
+
+pub fn Text.waypoint_count(t: Text) -> u64 { t.waypoints.len() }
+pub fn Text.span_count(t: Text) -> u64 { t.spans.len() }
+
+pub fn Text.to_str(t: Text) -> str {
+    let out = ""
+    let s = first_span(t)
+    while s != NONE {
+        let span = t.spans[s]
+        if !span.deleted {
+            for n in span.start..span.start + span.len {
+                std.text.push_char(mut out, t.peers[span.peer.to_u64()].chars[n.to_u64()])
+            }
+        }
+        s = span_after(t, s)
+    }
+    out
+}
+
+/// IDs of all characters in list order, deleted ones included.
+pub fn Text.ids(t: Text) -> Vec<fugue.Id> {
+    let out: Vec<fugue.Id> = []
+    let s = first_span(t)
+    while s != NONE {
+        let span = t.spans[s]
+        for n in span.start..span.start + span.len { out.push(id_of(t, Elem { peer: span.peer, n })) }
+        s = span_after(t, s)
+    }
+    out
+}
+
+/// Inserts `value` at `index` and returns the operation to broadcast.
+pub fn Text.insert(mut t: Text, index: u64, value: std.text.Char) -> fugue.Op<std.text.Char>
+    fails { fugue.OutOfRange }
+{
+    let len = t.len()
+    if index > len { fail fugue.OutOfRange { index, len } }
+    let e = Elem { peer: 0, n: t.peers[0].chars.len().to_u32() }
+    let left_origin = ROOT
+    let parent = ROOT
+    let side: fugue.Side = .Right
+    if index == 0 {
+        if t.first_right.contains(ROOT) {
+            parent = first_elem(t)
+            side = .Left
+        }
+    } else {
+        let at = visible_at(t, index - 1)
+        left_origin = at
+        parent = at
+        if has_right_child(t, at) {
+            parent = elem_after(t, at)
+            side = .Left
+        }
+    }
+    t.peers[0].chars.push(value)
+    let _ = link(mut t, e, parent, side)
+    place_after(mut t, e, left_origin)
+    .Insert { node: fugue.Insert<std.text.Char> {
+        id: id_of(t, e), value, parent: parent_id(t, parent), side,
+    } }
+}
+
+/// Deletes the character at `index` and returns the operation to broadcast.
+pub fn Text.delete(mut t: Text, index: u64) -> fugue.Op<std.text.Char>
+    fails { fugue.OutOfRange }
+{
+    let len = t.len()
+    if index >= len { fail fugue.OutOfRange { index, len } }
+    let e = visible_at(t, index)
+    hide(mut t, e)
+    .Delete { id: id_of(t, e) }
+}
+
+/// Applies an operation from another replica. Operations must arrive in causal order;
+/// `fugue.causal.Causal` takes care of that.
+pub fn Text.apply(mut t: Text, op: fugue.Op<std.text.Char>) fails { fugue.BadOp } {
+    match op {
+        .Insert { node } => {
+            let parent = ROOT
+            if node.parent is .Some(id) { parent = find(t, id)? }
+            if node.side == .Left && parent == ROOT { fail .LeftOfRoot { id: node.id } }
+            let peer = t.peer_at.lookup(node.id.replica) ?? NONE
+            let seen = if peer == NONE { 0u64 } else { t.peers[peer.to_u64()].chars.len() }
+            if node.id.counter != seen { fail .OutOfOrder { id: node.id } }
+            if peer == NONE { peer = add_peer(mut t, node.id.replica) }
+            let e = Elem { peer, n: seen.to_u32() }
+            t.peers[peer.to_u64()].chars.push(node.value)
+            let before = link(mut t, e, parent, node.side)
+            if before != NONE {
+                place_after(mut t, e, last_in(t, before))
+            } else if node.side == .Right {
+                place_after(mut t, e, parent)
+            } else {
+                place_before(mut t, e, first_after(t, e, parent))
+            }
+        }
+        .Delete { id } => {
+            let e = find(t, id)?
+            hide(mut t, e)
+        }
+    }
+}
+
+// Names
+
+priv fn add_peer(mut t: Text, replica: u64) -> u32 {
+    let peer = t.peers.len().to_u32()
+    t.peers.push(Peer { replica, chars: [], waypoints: [], spans: [] })
+    t.peer_at.insert(replica, peer)
+    peer
+}
+
+priv fn id_of(t: Text, e: Elem) -> fugue.Id {
+    fugue.Id { replica: t.peers[e.peer.to_u64()].replica, counter: e.n.to_u64() }
+}
+
+priv fn parent_id(t: Text, e: Elem) -> Option<fugue.Id> {
+    if e == ROOT { .None } else { .Some(id_of(t, e)) }
+}
+
+priv fn find(t: Text, id: fugue.Id) -> Elem fails { fugue.BadOp } {
+    let peer = t.peer_at.lookup(id.replica) ?? { fail .UnknownId { id } }
+    if id.counter >= t.peers[peer.to_u64()].chars.len() { fail .UnknownId { id } }
+    Elem { peer, n: id.counter.to_u32() }
+}
+
+// The Fugue tree
+
+/// Position in `peer.waypoints` of the waypoint holding element `n`.
+priv fn waypoint_slot(t: Text, e: Elem) -> u64 {
+    let slots: [u32] = t.peers[e.peer.to_u64()].waypoints
+    let lo: u64 = 0
+    let hi = slots.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if t.waypoints[slots[mid].to_u64()].start <= e.n { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Whether `e`'s right child is simply the next element of its waypoint.
+priv fn continues(t: Text, e: Elem) -> bool {
+    let peer = t.peers[e.peer.to_u64()]
+    if e.n.to_u64() + 1 >= peer.chars.len() { return false }
+    let slot = waypoint_slot(t, e)
+    slot + 1 == peer.waypoints.len()
+        || t.waypoints[peer.waypoints[slot + 1].to_u64()].start != e.n + 1
+}
+
+priv fn has_right_child(t: Text, e: Elem) -> bool {
+    t.first_right.contains(e) || continues(t, e)
+}
+
+priv fn add_waypoint(mut t: Text, e: Elem, parent: Elem, side: fugue.Side) -> u32 {
+    let w = t.waypoints.len().to_u32()
+    t.waypoints.push(Waypoint { peer: e.peer, start: e.n, parent, side, next: NONE })
+    let peer = e.peer.to_u64()
+    let slot = if t.peers[peer].waypoints.len() == 0 { 0u64 } else { waypoint_slot(t, e) + 1 }
+    insert_at(mut t.peers[peer].waypoints, slot, w)
+    w
+}
+
+/// Adds `e`, its replica's newest element, to the tree. Returns the sibling waypoint just before
+/// it, or `NONE` if it is the first child on its side.
+priv fn link(mut t: Text, e: Elem, parent: Elem, side: fugue.Side) -> u32 {
+    let sequential = side == .Right && e.n > 0 && parent == Elem { peer: e.peer, n: e.n - 1 }
+    if sequential && !t.first_right.contains(parent) { return NONE }
+    if side == .Right && !sequential && parent != ROOT && continues(t, parent) {
+        // A sibling for an element inside a waypoint: cut it there so both are listed.
+        let rest = add_waypoint(mut t, Elem { peer: parent.peer, n: parent.n + 1 }, parent, .Right)
+        t.first_right.insert(parent, rest)
+    }
+    let w = add_waypoint(mut t, e, parent, side)
+    link_sibling(mut t, w)
+}
+
+/// Puts waypoint `w` in its parent's sibling list, by ID. Returns the sibling before it.
+priv fn link_sibling(mut t: Text, w: u32) -> u32 {
+    let Waypoint { peer, start, parent, side, .. } = t.waypoints[w.to_u64()]
+    let id = id_of(t, Elem { peer, n: start })
+    let after = first_child(t, parent, side)
+    let before = NONE
+    while after != NONE {
+        let sib = t.waypoints[after.to_u64()]
+        if id < id_of(t, Elem { peer: sib.peer, n: sib.start }) { break }
+        before = after
+        after = sib.next
+    }
+    t.waypoints[w.to_u64()].next = after
+    if before != NONE {
+        t.waypoints[before.to_u64()].next = w
+    } else if side == .Left {
+        t.first_left.insert(parent, w)
+    } else {
+        t.first_right.insert(parent, w)
+    }
+    before
+}
+
+priv fn first_child(t: Text, parent: Elem, side: fugue.Side) -> u32 {
+    if side == .Left { t.first_left.lookup(parent) ?? NONE }
+    else { t.first_right.lookup(parent) ?? NONE }
+}
+
+/// The last element the traversal visits in the subtree of waypoint `w`.
+priv fn last_in(t: Text, w: u32) -> Elem {
+    let at = w
+    while true {
+        let e = last_of(t, at)
+        let child = first_child(t, e, .Right)
+        if child == NONE { return e }
+        while t.waypoints[child.to_u64()].next != NONE { child = t.waypoints[child.to_u64()].next }
+        at = child
+    }
+    ROOT
+}
+
+priv fn last_of(t: Text, w: u32) -> Elem {
+    let Waypoint { peer, start, .. } = t.waypoints[w.to_u64()]
+    let p = t.peers[peer.to_u64()]
+    let slot = waypoint_slot(t, Elem { peer, n: start }) + 1
+    let end = if slot < p.waypoints.len() { t.waypoints[p.waypoints[slot].to_u64()].start }
+        else { p.chars.len().to_u32() }
+    Elem { peer, n: end - 1 }
+}
+
+/// The element visited right after `e`, a new first left child of `parent`.
+priv fn first_after(t: Text, e: Elem, parent: Elem) -> Elem {
+    let w = first_child(t, parent, .Left)
+    let next = t.waypoints[w.to_u64()].next
+    if next == NONE { return parent }
+    while true {
+        let Waypoint { peer, start, .. } = t.waypoints[next.to_u64()]
+        let first = Elem { peer, n: start }
+        next = first_child(t, first, .Left)
+        if next == NONE { return first }
+    }
+    e
+}
+
+// The list order
+
+priv fn visible_in(t: Text, s: u32) -> u32 {
+    if s == NONE { 0 } else { t.spans[s.to_u64()].visible }
+}
+
+priv fn own_visible(s: Span) -> u32 { if s.deleted { 0 } else { s.len } }
+
+/// The element at a visible index, which must be in range.
+priv fn visible_at(t: Text, index: u64) -> Elem {
+    let left = index.to_u32()
+    let at = t.top
+    while true {
+        let span = t.spans[at.to_u64()]
+        let before = visible_in(t, span.left)
+        if left < before { at = span.left; continue }
+        left -= before
+        let own = own_visible(span)
+        if left < own { return Elem { peer: span.peer, n: span.start + left } }
+        left -= own
+        at = span.right
+    }
+    ROOT
+}
+
+/// Position in `peer.spans` of the span holding `e`.
+priv fn span_slot(t: Text, e: Elem) -> u64 {
+    let slots: [u32] = t.peers[e.peer.to_u64()].spans
+    let lo: u64 = 0
+    let hi = slots.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if t.spans[slots[mid].to_u64()].start <= e.n { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn span_of(t: Text, e: Elem) -> u32 { t.peers[e.peer.to_u64()].spans[span_slot(t, e)] }
+
+priv fn first_span(t: Text) -> u32 {
+    if t.top == NONE { return NONE }
+    let s = t.top
+    while t.spans[s.to_u64()].left != NONE { s = t.spans[s.to_u64()].left }
+    s
+}
+
+priv fn first_elem(t: Text) -> Elem {
+    let span = t.spans[first_span(t).to_u64()]
+    Elem { peer: span.peer, n: span.start }
+}
+
+priv fn span_after(t: Text, s: u32) -> u32 {
+    let at = t.spans[s.to_u64()].right
+    if at != NONE {
+        while t.spans[at.to_u64()].left != NONE { at = t.spans[at.to_u64()].left }
+        return at
+    }
+    let child = s
+    at = t.spans[s.to_u64()].up
+    while at != NONE && t.spans[at.to_u64()].right == child {
+        child = at
+        at = t.spans[at.to_u64()].up
+    }
+    at
+}
+
+priv fn span_before(t: Text, s: u32) -> u32 {
+    let at = t.spans[s.to_u64()].left
+    if at != NONE {
+        while t.spans[at.to_u64()].right != NONE { at = t.spans[at.to_u64()].right }
+        return at
+    }
+    let child = s
+    at = t.spans[s.to_u64()].up
+    while at != NONE && t.spans[at.to_u64()].left == child {
+        child = at
+        at = t.spans[at.to_u64()].up
+    }
+    at
+}
+
+/// The element after `e` in list order, which must exist.
+priv fn elem_after(t: Text, e: Elem) -> Elem {
+    let s = span_of(t, e)
+    let span = t.spans[s.to_u64()]
+    if e.n + 1 < span.start + span.len { return Elem { peer: e.peer, n: e.n + 1 } }
+    let next = t.spans[span_after(t, s).to_u64()]
+    Elem { peer: next.peer, n: next.start }
+}
+
+/// Puts the new element `e` right after `left` in the list, or first if `left` is the root.
+priv fn place_after(mut t: Text, e: Elem, left: Elem) {
+    if left == ROOT {
+        let first = first_span(t)
+        let s = add_span(mut t, e, 1, false)
+        if first == NONE { t.top = s } else { hang(mut t, s, first, .Left) }
+        return
+    }
+    let s = span_of(t, left)
+    let span = t.spans[s.to_u64()]
+    let keep = left.n + 1 - span.start
+    if keep < span.len { split(mut t, s, keep) }
+    if !span.deleted && span.peer == e.peer && left.n + 1 == e.n {
+        t.spans[s.to_u64()].len += 1
+        grow(mut t, s, 1)
+        return
+    }
+    let new = add_span(mut t, e, 1, false)
+    hang_after(mut t, new, s)
+}
+
+/// Puts the new element `e` right before `right` in the list.
+priv fn place_before(mut t: Text, e: Elem, right: Elem) {
+    let s = span_of(t, right)
+    let start = t.spans[s.to_u64()].start
+    if right.n > start {
+        place_after(mut t, e, Elem { peer: right.peer, n: right.n - 1 })
+        return
+    }
+    let new = add_span(mut t, e, 1, false)
+    let before = span_before(t, s)
+    if before == NONE { hang(mut t, new, s, .Left) } else { hang_after(mut t, new, before) }
+}
+
+/// Deletes `e`. Deleting neighbours one by one grows one deleted span.
+priv fn hide(mut t: Text, e: Elem) {
+    let s = span_of(t, e)
+    let span = t.spans[s.to_u64()]
+    if span.deleted { return }
+    t.peers[e.peer.to_u64()].chars[e.n.to_u64()] = std.text.Char(0)
+    if span.len == 1 {
+        t.spans[s.to_u64()].deleted = true
+        shrink(mut t, s, 1)
+        return
+    }
+    if e.n == span.start {
+        let before = span_before(t, s)
+        if before != NONE {
+            let b = t.spans[before.to_u64()]
+            if b.deleted && b.peer == e.peer && b.start + b.len == e.n {
+                t.spans[before.to_u64()].len += 1
+                t.spans[s.to_u64()].start += 1
+                t.spans[s.to_u64()].len -= 1
+                shrink(mut t, s, 1)
+                return
+            }
+        }
+    } else if e.n + 1 == span.start + span.len {
+        let after = span_after(t, s)
+        if after != NONE {
+            let a = t.spans[after.to_u64()]
+            if a.deleted && a.peer == e.peer && a.start == e.n + 1 {
+                t.spans[after.to_u64()].start -= 1
+                t.spans[after.to_u64()].len += 1
+                t.spans[s.to_u64()].len -= 1
+                shrink(mut t, s, 1)
+                return
+            }
+        }
+    }
+    let target = s
+    if e.n > span.start { target = split(mut t, s, e.n - span.start) }
+    if t.spans[target.to_u64()].len > 1 { let _ = split(mut t, target, 1) }
+    t.spans[target.to_u64()].deleted = true
+    shrink(mut t, target, 1)
+}
+
+// The treap
+
+@overflow(wrap)
+priv fn priority(s: u32) -> u64 {
+    let x = (s.to_u64() + 1) * 0x9E3779B97F4A7C15
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+    x ^ (x >> 31)
+}
+
+/// Makes a span that is not in the treap yet.
+priv fn add_span(mut t: Text, e: Elem, len: u32, deleted: bool) -> u32 {
+    let s = t.spans.len().to_u32()
+    let peer = e.peer.to_u64()
+    let slot = if t.peers[peer].spans.len() == 0 { 0u64 } else { span_slot(t, e) + 1 }
+    t.spans.push(Span {
+        peer: e.peer, start: e.n, len, deleted, up: NONE, left: NONE, right: NONE,
+        visible: if deleted { 0 } else { len },
+    })
+    insert_at(mut t.peers[peer].spans, slot, s)
+    s
+}
+
+/// Keeps the first `keep` elements in `s` and moves the rest to a new span after it.
+priv fn split(mut t: Text, s: u32, keep: u32) -> u32 {
+    let span = t.spans[s.to_u64()]
+    let rest = span.len - keep
+    t.spans[s.to_u64()].len = keep
+    if !span.deleted { shrink(mut t, s, rest) }
+    let new = add_span(mut t, Elem { peer: span.peer, n: span.start + keep }, rest, span.deleted)
+    hang_after(mut t, new, s)
+    new
+}
+
+priv fn grow(mut t: Text, s: u32, by: u32) {
+    let at = s
+    while at != NONE {
+        t.spans[at.to_u64()].visible += by
+        at = t.spans[at.to_u64()].up
+    }
+}
+
+priv fn shrink(mut t: Text, s: u32, by: u32) {
+    let at = s
+    while at != NONE {
+        t.spans[at.to_u64()].visible -= by
+        at = t.spans[at.to_u64()].up
+    }
+}
+
+priv fn hang_after(mut t: Text, new: u32, s: u32) {
+    let right = t.spans[s.to_u64()].right
+    if right == NONE { hang(mut t, new, s, .Right); return }
+    while t.spans[right.to_u64()].left != NONE { right = t.spans[right.to_u64()].left }
+    hang(mut t, new, right, .Left)
+}
+
+/// Adds `new` as a leaf under `up`, then rotates it up until priorities are in heap order.
+priv fn hang(mut t: Text, new: u32, up: u32, side: fugue.Side) {
+    if side == .Left { t.spans[up.to_u64()].left = new } else { t.spans[up.to_u64()].right = new }
+    t.spans[new.to_u64()].up = up
+    grow(mut t, up, t.spans[new.to_u64()].visible)
+    let own = priority(new)
+    while t.spans[new.to_u64()].up != NONE && priority(t.spans[new.to_u64()].up) < own {
+        rotate_up(mut t, new)
+    }
+}
+
+priv fn rotate_up(mut t: Text, s: u32) {
+    let p = t.spans[s.to_u64()].up
+    let g = t.spans[p.to_u64()].up
+    let inner: u32 = NONE
+    if t.spans[p.to_u64()].left == s {
+        inner = t.spans[s.to_u64()].right
+        t.spans[p.to_u64()].left = inner
+        t.spans[s.to_u64()].right = p
+    } else {
+        inner = t.spans[s.to_u64()].left
+        t.spans[p.to_u64()].right = inner
+        t.spans[s.to_u64()].left = p
+    }
+    if inner != NONE { t.spans[inner.to_u64()].up = p }
+    t.spans[p.to_u64()].up = s
+    t.spans[s.to_u64()].up = g
+    if g == NONE { t.top = s }
+    else if t.spans[g.to_u64()].left == p { t.spans[g.to_u64()].left = s }
+    else { t.spans[g.to_u64()].right = s }
+    let parent = t.spans[p.to_u64()]
+    t.spans[s.to_u64()].visible = parent.visible
+    t.spans[p.to_u64()].visible =
+        own_visible(parent) + visible_in(t, parent.left) + visible_in(t, parent.right)
+}
+
+/// `Vec.insert` for an index known to be in range.
+priv fn insert_at(mut xs: Vec<u32>, i: u64, x: u32) {
+    xs.push(x)
+    let j = xs.len() - 1
+    while j > i {
+        xs.swap(j, j - 1)
+        j -= 1
+    }
+}
