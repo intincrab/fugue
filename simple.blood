@@ -1,0 +1,274 @@
+namespace fugue.simple
+
+/// How right-side siblings are ordered. This is the only difference between the two algorithms.
+@derive(Copy, Eq, Show)
+pub enum Order {
+    /// By ID (Algorithm 1).
+    Fugue
+    /// By right origin, last first, then by ID (Definition 6). Maximally non-interleaving.
+    FugueMax
+}
+
+// Nodes are named by their position in `List.nodes`. `END` stands for the end of the list.
+const ROOT: u64 = 0
+const END: u64 = std.u64.MAX
+
+priv struct Node<V> {
+    id: fugue.Id
+    /// `.None` once deleted (the paper's ⊥), and always for the root.
+    value: Option<V>
+    parent: u64
+    side: fugue.Side
+    right_origin: u64
+    left: Vec<u64>
+    right: Vec<u64>
+    /// Nodes in this subtree that still have a value, and all nodes in it.
+    visible: u64
+    total: u64
+}
+
+/// A replica of a list, written to follow Algorithm 1 line by line: one object per element, tree
+/// walks for every operation. `fugue.text.Text` is the fast version.
+///
+/// Subtree sizes replace the pseudocode's call to `values()` when looking up an index.
+pub struct List<V> {
+    priv replica: u64
+    priv order: Order
+    priv counter: u64
+    priv nodes: Vec<Node<V>>
+    priv at: Map<fugue.Id, u64>
+}
+
+pub fn List.new<V>(replica: u64, order: Order) -> List<V> {
+    let root = Node<V> {
+        id: fugue.Id { replica: 0, counter: 0 }, value: .None, parent: END, side: .Right,
+        right_origin: END, left: [], right: [], visible: 0, total: 0,
+    }
+    let nodes: Vec<Node<V>> = []
+    nodes.push(move root)
+    List<V> { replica, order, counter: 0, nodes: move nodes, at: Map.new<fugue.Id, u64>() }
+}
+
+pub fn List.len<V>(l: List<V>) -> u64 { l.nodes[ROOT].visible }
+
+/// Every element the replica has seen, deleted ones included.
+pub fn List.len_with_deleted<V>(l: List<V>) -> u64 { l.nodes.len() - 1 }
+
+/// The list's current values, in order.
+pub fn List.values<V: std.Clone>(l: List<V>) -> Vec<V> {
+    let out: Vec<V> = Vec.with_capacity<V>(l.len())
+    let n = next(l, ROOT)
+    while n != END {
+        if l.nodes[n].value is .Some(v) { out.push(v.clone()) }
+        n = next(l, n)
+    }
+    out
+}
+
+/// IDs of all elements in list order, deleted ones included.
+pub fn List.ids<V>(l: List<V>) -> Vec<fugue.Id> {
+    let out: Vec<fugue.Id> = Vec.with_capacity<fugue.Id>(l.len_with_deleted())
+    let n = next(l, ROOT)
+    while n != END {
+        out.push(l.nodes[n].id)
+        n = next(l, n)
+    }
+    out
+}
+
+/// Inserts `value` at `index` and returns the operation to broadcast (lines 21-29).
+pub fn List.insert<V: std.Clone>(mut l: List<V>, index: u64, move value: V) -> fugue.Op<V>
+    fails { fugue.OutOfRange }
+{
+    let len = l.len()
+    if index > len { fail fugue.OutOfRange { index, len } }
+    let left_origin = if index == 0 { ROOT } else { visible_at(l, index - 1) }
+    let right_origin = next(l, left_origin)
+    let id = fugue.Id { replica: l.replica, counter: l.counter }
+
+    let first_right = l.nodes[left_origin].right.len() == 0
+    let parent = if first_right { left_origin } else { right_origin }
+    let side: fugue.Side = if first_right { .Right } else { .Left }
+    let tag = if first_right && l.order == .FugueMax { right_origin } else { END }
+
+    let node = fugue.Insert<V> {
+        id, value: value.clone(), parent: l.id_of(parent), side, right_origin: l.id_of(tag),
+    }
+    attach(mut l, id, move value, parent, side, tag)
+    .Insert { node: move node }
+}
+
+/// Deletes the element at `index` and returns the operation to broadcast (lines 39-41).
+pub fn List.delete<V>(mut l: List<V>, index: u64) -> fugue.Op<V> fails { fugue.OutOfRange } {
+    let len = l.len()
+    if index >= len { fail fugue.OutOfRange { index, len } }
+    let n = visible_at(l, index)
+    let id = l.nodes[n].id
+    clear(mut l, n)
+    .Delete { id }
+}
+
+/// Applies an operation from another replica (lines 30-38 and 42-44). Operations must arrive in
+/// causal order; `fugue.causal.Causal` takes care of that.
+pub fn List.apply<V>(mut l: List<V>, move op: fugue.Op<V>) fails { fugue.BadOp } {
+    match move op {
+        .Insert { node } => {
+            let parent = l.find(node.parent, ROOT)?
+            if node.side == .Left && parent == ROOT { fail .LeftOfRoot { id: node.id } }
+            let tag = l.find(node.right_origin, END)?
+            if l.at.contains(node.id) { fail .OutOfOrder { id: node.id } }
+            attach(mut l, node.id, move node.value, parent, node.side, tag)
+        }
+        .Delete { id } => {
+            let n = l.find(.Some(id), END)?
+            clear(mut l, n)
+        }
+    }
+}
+
+priv fn List.id_of<V>(l: List<V>, n: u64) -> Option<fugue.Id> {
+    if n == ROOT || n == END { .None } else { .Some(l.nodes[n].id) }
+}
+
+priv fn List.find<V>(l: List<V>, id: Option<fugue.Id>, missing: u64) -> u64 fails { fugue.BadOp } {
+    let .Some(known) = id else { return missing }
+    l.at.lookup(known) ?? { fail .UnknownId { id: known } }
+}
+
+priv fn attach<V>(
+    mut l: List<V>, id: fugue.Id, move value: V, parent: u64, side: fugue.Side, right_origin: u64,
+) {
+    let n = l.nodes.len()
+    let i = sibling_index(l, id, parent, side, right_origin)
+    match side {
+        .Left => insert_at(mut l.nodes[parent].left, i, n)
+        .Right => insert_at(mut l.nodes[parent].right, i, n)
+    }
+    l.nodes.push(Node<V> {
+        id, value: .Some(move value), parent, side, right_origin, left: [], right: [],
+        visible: 0, total: 0,
+    })
+    l.at.insert(id, n)
+    if id.replica == l.replica && id.counter >= l.counter { l.counter = id.counter + 1 }
+    let up = n
+    while up != END {
+        l.nodes[up].visible += 1
+        l.nodes[up].total += 1
+        up = l.nodes[up].parent
+    }
+}
+
+/// Where a new node goes among its same-side siblings (lines 33 and 36, and Section 5.3).
+priv fn sibling_index<V>(
+    l: List<V>, id: fugue.Id, parent: u64, side: fugue.Side, right_origin: u64,
+) -> u64 {
+    let sibs: [u64] = if side == .Left { l.nodes[parent].left } else { l.nodes[parent].right }
+    for i in 0..sibs.len() {
+        let sib = l.nodes[sibs[i]]
+        if side == .Right && l.order == .FugueMax && sib.right_origin != right_origin {
+            if rank(l, right_origin) > rank(l, sib.right_origin) { return i }
+        } else if id < sib.id {
+            return i
+        }
+    }
+    sibs.len()
+}
+
+priv fn clear<V>(mut l: List<V>, n: u64) {
+    if l.nodes[n].value is .None { return }
+    l.nodes[n].value = .None
+    let up = n
+    while up != END {
+        l.nodes[up].visible -= 1
+        up = l.nodes[up].parent
+    }
+}
+
+/// The node holding the `index`-th value.
+priv fn visible_at<V>(l: List<V>, index: u64) -> u64 {
+    let n: u64 = ROOT
+    let left = index
+    while true {
+        let node = l.nodes[n]
+        let down = END
+        for c in node.left {
+            let size = l.nodes[c].visible
+            if left < size { down = c; break }
+            left -= size
+        }
+        if down == END {
+            if node.value is .Some(_) {
+                if left == 0 { return n }
+                left -= 1
+            }
+            for c in node.right {
+                let size = l.nodes[c].visible
+                if left < size { down = c; break }
+                left -= size
+            }
+        }
+        n = down
+    }
+    END
+}
+
+/// The next node in the traversal, deleted ones included, or `END`.
+priv fn next<V>(l: List<V>, n: u64) -> u64 {
+    if l.nodes[n].right.len() > 0 { return first_in(l, l.nodes[n].right[0]) }
+    let at = n
+    while at != ROOT {
+        let parent = l.nodes[at].parent
+        let left = l.nodes[at].side == .Left
+        let sibs: [u64] = if left { l.nodes[parent].left } else { l.nodes[parent].right }
+        let i = index_of(sibs, at)
+        if i + 1 < sibs.len() { return first_in(l, sibs[i + 1]) }
+        if left { return parent }
+        at = parent
+    }
+    END
+}
+
+/// The first node the traversal visits in `n`'s subtree.
+priv fn first_in<V>(l: List<V>, n: u64) -> u64 {
+    let at = n
+    while l.nodes[at].left.len() > 0 { at = l.nodes[at].left[0] }
+    at
+}
+
+/// How many nodes come before `n` in list order, deleted ones included.
+priv fn rank<V>(l: List<V>, n: u64) -> u64 {
+    if n == END { return END }
+    let before: u64 = 0
+    for c in l.nodes[n].left { before += l.nodes[c].total }
+    let at = n
+    while at != ROOT {
+        let parent = l.nodes[at].parent
+        let left = l.nodes[at].side == .Left
+        let sibs: [u64] = if left { l.nodes[parent].left } else { l.nodes[parent].right }
+        for c in sibs {
+            if c == at { break }
+            before += l.nodes[c].total
+        }
+        if !left {
+            before += 1
+            for c in l.nodes[parent].left { before += l.nodes[c].total }
+        }
+        at = parent
+    }
+    before
+}
+
+priv fn index_of(xs: [u64], x: u64) -> u64 {
+    for i in 0..xs.len() { if xs[i] == x { return i } }
+    xs.len()
+}
+
+/// `Vec.insert` for an index known to be in range.
+priv fn insert_at(mut xs: Vec<u64>, i: u64, x: u64) {
+    xs.push(x)
+    let j = xs.len() - 1
+    while j > i {
+        xs.swap(j, j - 1)
+        j -= 1
+    }
+}

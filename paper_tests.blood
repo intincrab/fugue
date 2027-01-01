@@ -1,0 +1,188 @@
+namespace fugue.paper_tests
+
+// The paper's worked examples. Replica IDs decide ties, so each example runs with IDs both ways.
+
+fn list(replica: u64, order: fugue.simple.Order) -> fugue.simple.List<str> {
+    fugue.simple.List.new<str>(replica, order)
+}
+
+fn show(l: fugue.simple.List<str>) -> str { std.text.join(l.values(), "") }
+
+fn add(mut l: fugue.simple.List<str>, index: u64, value: str) -> fugue.Op<str>
+    fails { fugue.OutOfRange }
+{
+    l.insert(index, value.clone())?
+}
+
+fn add_all(mut l: fugue.simple.List<str>, index: u64, text: str) -> Vec<fugue.Op<str>>
+    fails { fugue.OutOfRange }
+{
+    let ops: Vec<fugue.Op<str>> = []
+    for i in 0..text.len() { ops.push(add(mut l, index + i, text[i..i + 1].clone())?) }
+    ops
+}
+
+fn get(mut l: fugue.simple.List<str>, ops: [fugue.Op<str>]) fails { fugue.BadOp } {
+    for op in ops { l.apply(op.clone())? }
+}
+
+const ORDERS: [fugue.simple.Order; 2] = [.Fugue, .FugueMax]
+
+test "figure 1: eggs and bread stay whole" {
+    for order in ORDERS {
+        let a = list(1, order)
+        let b = list(2, order)
+        get(mut b, add_all(mut a, 0, "milk\n")?)?
+        let eggs = add_all(mut a, 5, "eggs\n")?
+        let bread = add_all(mut b, 5, "bread\n")?
+        get(mut a, bread)?
+        get(mut b, eggs)?
+        assert show(a) == "milk\neggs\nbread\n"
+        assert show(b) == show(a)
+    }
+}
+
+test "figure 2: prepended shopping lists stay whole" {
+    for order in ORDERS {
+        let a = list(1, order)
+        let b = list(2, order)
+        get(mut b, [add(mut a, 0, "Shopping ")?])?
+        let fruit = [add(mut a, 1, "bananas ")?, add(mut a, 1, "apples ")?, add(mut a, 1, "Fruit: ")?]
+        let bakery = [add(mut b, 1, "cake ")?, add(mut b, 1, "bread ")?, add(mut b, 1, "Bakery: ")?]
+        get(mut a, bakery)?
+        get(mut b, fruit)?
+        // The ID tie is between bananas and cake, the first item each user added.
+        assert show(a) == "Shopping Fruit: apples bananas Bakery: bread cake "
+        assert show(b) == show(a)
+    }
+}
+
+test "figure 4: a second insert at one spot becomes a left child" {
+    let l = list(1, .Fugue)
+    let _ = add_all(mut l, 0, "ab")?
+    let .Insert { node: g } = add(mut l, 1, "g")? else { assert false; return }
+    let .Insert { node: h } = add(mut l, 1, "h")? else { assert false; return }
+    // "b" is already a's right child, so both go on the left of what follows.
+    assert g.side == .Left && g.parent == .Some(fugue.Id { replica: 1, counter: 1 })
+    assert h.side == .Left && h.parent == .Some(g.id)
+    assert show(l) == "ahgb"
+}
+
+/// Figure 7, with X and Y inserted by replicas `x` and `y`. A, B and C come from 1, 2 and 3.
+fn figure_7(order: fugue.simple.Order, x: u64, y: u64) -> str
+    fails { fugue.OutOfRange, fugue.BadOp }
+{
+    let a = [add(mut list(1, order), 0, "A")?]
+    let b = [add(mut list(2, order), 0, "B")?]
+    let c = [add(mut list(3, order), 0, "C")?]
+    let one = list(x, order)
+    get(mut one, a)?
+    get(mut one, c)?
+    let two = list(y, order)
+    get(mut two, b)?
+    get(mut two, a)?
+    let x_op = [add(mut one, 1, "X")?]
+    let y_op = [add(mut two, 1, "Y")?]
+    assert show(one) == "AXC" && show(two) == "AYB"
+    get(mut one, b)?
+    assert show(one) == "AXBC"
+    get(mut one, y_op)?
+    get(mut two, c)?
+    get(mut two, x_op)?
+    assert show(one) == show(two)
+    show(one)
+}
+
+test "figure 7: FugueMax always gives AXYBC, Fugue depends on IDs" {
+    assert figure_7(.FugueMax, 4, 5)? == "AXYBC"
+    assert figure_7(.FugueMax, 5, 4)? == "AXYBC"
+    assert figure_7(.Fugue, 4, 5)? == "AXYBC"
+    assert figure_7(.Fugue, 5, 4)? == "AYXBC"
+}
+
+test "appendix A.1: ab and x never merge to axb" {
+    for order in ORDERS {
+        for ids in [(1u64, 2u64), (2u64, 1u64)] {
+            // Forward: a, then b after it.
+            let one = list(ids.0, order)
+            let two = list(ids.1, order)
+            let ab = add_all(mut one, 0, "ab")?
+            let x = [add(mut two, 0, "x")?]
+            get(mut one, x)?
+            get(mut two, ab)?
+            assert show(one) == show(two)
+            assert show(one) != "axb"
+
+            // Backward: b, then a before it.
+            one = list(ids.0, order)
+            two = list(ids.1, order)
+            let ba = [add(mut one, 0, "b")?, add(mut one, 0, "a")?]
+            x = [add(mut two, 0, "x")?]
+            get(mut one, x)?
+            get(mut two, ba)?
+            assert show(one) == show(two)
+            assert show(one) != "axb"
+        }
+    }
+}
+
+test "appendix A.1.9: backward inserts from two replicas stay whole (Yjs gives axb)" {
+    for order in ORDERS {
+        let one = list(1, order)
+        let two = list(2, order)
+        let three = list(3, order)
+        let b = [add(mut three, 0, "b")?]
+        get(mut one, b)?
+        let a = [add(mut one, 0, "a")?]
+        let x = [add(mut two, 0, "x")?]
+        get(mut one, x)?
+        assert show(one) == "xab"
+        get(mut two, b)?
+        get(mut two, a)?
+        assert show(two) == "xab"
+    }
+}
+
+test "figure 10: the execution that broke the 2019 algorithm converges" {
+    for order in ORDERS {
+        // IDs follow the paper's timestamps: e < c < d < b.
+        let base = list(0, order)
+        let a = [add(mut base, 0, "a")?]
+        let left = list(1, order)
+        let right = list(2, order)
+        let third = list(3, order)
+        let fourth = list(4, order)
+        get(mut left, a)?
+        let e = [add(mut left, 1, "e")?]
+        get(mut right, a)?
+        let c = [add(mut right, 1, "c")?]
+        get(mut third, a)?
+        get(mut third, e)?
+        let d = [add(mut third, 1, "d")?]
+        get(mut fourth, a)?
+        get(mut fourth, e)?
+        get(mut fourth, c)?
+        let b = [add(mut fourth, 1, "b")?]
+        get(mut third, c)?
+        get(mut third, b)?
+        get(mut fourth, d)?
+        get(mut left, c)?
+        get(mut left, b)?
+        get(mut left, d)?
+        assert show(third) == show(fourth) && show(left) == show(third)
+    }
+}
+
+test "operations out of causal order are refused" {
+    let a = list(1, .Fugue)
+    let b = list(2, .Fugue)
+    let ops = add_all(mut a, 0, "ab")?
+    let late = try b.apply(ops[1].clone())
+    assert late == .Err(fugue.BadOp.UnknownId { id: fugue.Id { replica: 1, counter: 0 } })
+    get(mut b, ops)?
+    let again = try b.apply(ops[1].clone())
+    assert again == .Err(fugue.BadOp.OutOfOrder { id: fugue.Id { replica: 1, counter: 1 } })
+    let past = try b.insert(3, "z")
+    assert past.is_err()
+    assert show(b) == "ab"
+}

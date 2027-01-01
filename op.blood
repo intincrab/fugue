@@ -1,0 +1,42 @@
+namespace fugue
+
+/// Names one element of the list. Replica IDs must be unique, and each replica counts its own
+/// elements from 0, so an ID is never used twice.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Id { pub replica: u64, pub counter: u64 }
+
+/// Which side of its parent a node hangs on.
+@derive(Copy, Eq, Show)
+pub enum Side { Left, Right }
+
+/// A new tree node, as sent to the other replicas (Algorithm 1, line 7).
+@derive(Eq, Show)
+pub struct Insert<V> {
+    pub id: Id
+    pub value: V
+    /// `.None` is the root.
+    pub parent: Option<Id>
+    pub side: Side
+    /// FugueMax sends this with right children; `.None` is the end of the list. Fugue leaves it
+    /// `.None` and never reads it.
+    pub right_origin: Option<Id> = .None
+}
+
+@derive(Eq, Show)
+pub enum Op<V> {
+    Insert { node: Insert<V> }
+    Delete { id: Id }
+}
+
+/// The index is past the end of the list.
+@derive(Copy, Eq, Show)
+pub struct OutOfRange { pub index: u64, pub len: u64 }
+
+/// An operation arrived before one it depends on, or reuses an ID. Causal broadcast prevents both.
+@derive(Copy, Eq, Show)
+pub enum BadOp {
+    UnknownId { id: Id }
+    OutOfOrder { id: Id }
+    /// The root has no left side: nothing comes before the start of the list.
+    LeftOfRoot { id: Id }
+}
