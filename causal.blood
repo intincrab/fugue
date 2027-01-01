@@ -1,0 +1,71 @@
+namespace fugue.causal
+
+/// One broadcast message. `seq` counts the sender's messages from 1; `deps` is how many messages
+/// from each other replica the sender had delivered when it sent this one.
+@derive(Eq, Show)
+pub struct Message<M> {
+    pub sender: u64
+    pub seq: u64
+    pub deps: Vec<Dep>
+    pub body: M
+}
+
+@derive(Copy, Eq, Show)
+pub struct Dep { pub replica: u64, pub count: u64 }
+
+/// Causal broadcast (Section 2.1): holds back a message until everything its sender had seen has
+/// been delivered here too. The network may delay, reorder and repeat messages.
+pub struct Causal<M> {
+    priv replica: u64
+    priv seen: Map<u64, u64>
+    priv waiting: Vec<Message<M>>
+}
+
+pub fn Causal.new<M>(replica: u64) -> Causal<M> {
+    Causal<M> { replica, seen: Map.new<u64, u64>(), waiting: [] }
+}
+
+/// Wraps an operation this replica has already applied to itself.
+pub fn Causal.send<M>(mut c: Causal<M>, move body: M) -> Message<M> {
+    let deps: Vec<Dep> = []
+    for r in c.seen.keys_view() {
+        if r != c.replica { deps.push(Dep { replica: r, count: c.count(r) }) }
+    }
+    let seq = c.count(c.replica) + 1
+    c.seen.insert(c.replica, seq)
+    Message<M> { sender: c.replica, seq, deps: move deps, body: move body }
+}
+
+/// Takes a message from the network and returns every operation that can now be applied, in order.
+pub fn Causal.receive<M: std.Storable>(mut c: Causal<M>, move message: Message<M>) -> Vec<M> {
+    c.waiting.push(move message)
+    let ready: Vec<M> = []
+    let progress = true
+    while progress {
+        progress = false
+        let held: Vec<Message<M>> = []
+        for m in move std.mem.take(mut c.waiting) {
+            if m.seq <= c.count(m.sender) { continue }
+            if c.is_ready(m) {
+                c.seen.insert(m.sender, m.seq)
+                ready.push(move m.body)
+                progress = true
+            } else {
+                held.push(move m)
+            }
+        }
+        c.waiting = move held
+    }
+    ready
+}
+
+/// Messages held back because something they depend on hasn't arrived.
+pub fn Causal.waiting_count<M>(c: Causal<M>) -> u64 { c.waiting.len() }
+
+priv fn Causal.count<M>(c: Causal<M>, replica: u64) -> u64 { c.seen.lookup(replica) ?? 0 }
+
+priv fn Causal.is_ready<M>(c: Causal<M>, m: Message<M>) -> bool {
+    if m.seq != c.count(m.sender) + 1 { return false }
+    for d in m.deps { if c.count(d.replica) < d.count { return false } }
+    true
+}
